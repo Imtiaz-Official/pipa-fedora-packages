@@ -1,0 +1,33 @@
+diff --git a/drivers/usb/dwc3/dwc3-qcom-legacy.c b/drivers/usb/dwc3/dwc3-qcom-legacy.c
+index d3fad0f..c2aefe3 100644
+--- a/drivers/usb/dwc3/dwc3-qcom-legacy.c
++++ b/drivers/usb/dwc3/dwc3-qcom-legacy.c
+@@ -884,6 +884,28 @@ static int __maybe_unused dwc3_qcom_pm_resume(struct device *dev)
+ 	bool wakeup = device_may_wakeup(dev);
+ 	int ret;
+ 
++	/*
++	 * If the glue was already runtime suspended when system sleep began,
++	 * dwc3_qcom_pm_suspend() was a no-op. Leave the hardware suspended:
++	 * resuming it here would re-enable the clocks and the usb-ddr
++	 * interconnect vote while the runtime PM status stays "suspended",
++	 * so nothing would ever suspend it again.
++	 */
++	if (pm_runtime_status_suspended(dev)) {
++		qcom->pm_suspended = false;
++		/*
++		 * qcom_dwc3_resume_irq() ignores wakeup interrupts while
++		 * pm_suspended is set, so let the host controller check for
++		 * a pending connect event now.
++		 */
++		if (dwc3_qcom_is_host(qcom)) {
++			struct dwc3 *dwc = platform_get_drvdata(qcom->dwc3);
++
++			pm_request_resume(&dwc->xhci->dev);
++		}
++		return 0;
++	}
++
+ 	ret = dwc3_qcom_resume(qcom, wakeup);
+ 	if (ret)
+ 		return ret;
