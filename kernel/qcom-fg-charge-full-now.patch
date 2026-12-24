@@ -1,0 +1,33 @@
+diff --git a/drivers/power/supply/qcom_fg.c b/drivers/power/supply/qcom_fg.c
+index 4f42899..56a9384 100644
+--- a/drivers/power/supply/qcom_fg.c
++++ b/drivers/power/supply/qcom_fg.c
+@@ -867,6 +867,8 @@ static enum power_supply_property qcom_fg_props[] = {
+ 	POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN,
+ 	POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN,
+ 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
++	POWER_SUPPLY_PROP_CHARGE_FULL,
++	POWER_SUPPLY_PROP_CHARGE_NOW,
+ 	POWER_SUPPLY_PROP_PRESENT,
+ 	POWER_SUPPLY_PROP_TEMP,
+ 	POWER_SUPPLY_PROP_TEMP_MIN,
+@@ -941,6 +943,19 @@ static int qcom_fg_get_property(struct power_supply *psy,
+ 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+ 		val->intval = chip->batt_info->charge_full_design_uah;
+ 		break;
++	case POWER_SUPPLY_PROP_CHARGE_FULL:
++	case POWER_SUPPLY_PROP_CHARGE_NOW:
++		if (chip->batt_info->charge_full_design_uah <= 0)
++			return -ENODATA;
++		if (psp == POWER_SUPPLY_PROP_CHARGE_FULL) {
++			val->intval = chip->batt_info->charge_full_design_uah;
++			break;
++		}
++		ret = chip->ops->get_capacity(chip, &temp);
++		if (!ret)
++			val->intval = mult_frac(chip->batt_info->charge_full_design_uah,
++						temp, 100);
++		break;
+ 	case POWER_SUPPLY_PROP_PRESENT:
+ 		val->intval = 1;
+ 		break;

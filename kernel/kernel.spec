@@ -3,7 +3,7 @@
 Name: kernel-pipa
 ExclusiveArch: aarch64
 Version: 7.1.7
-Release: 3.pipa%{?dist}
+Release: 4.pipa%{?dist}
 Summary: AIO package for linux kernel, modules and headers for Xiaomi Pad 6 (pipa).
 URL: https://github.com/rr1111/linux-pipa
 Source1: %{url}/archive/%{_commit}/linux-pipa-%{_commit}.tar.gz
@@ -14,6 +14,9 @@ Patch2: hi846-reset-seq.patch
 Patch3: pipa-pps-charging.patch
 Patch4: pipa-refresh-rates-hdr.patch
 Patch5: dispcc-sm8250-pll1-fix.patch
+Patch6: qcom-pmic-typec-suspend-pdphy-fixes.patch
+Patch7: qcom-pm8150b-charger-sleep-pd-fixes.patch
+Patch8: qcom-fg-charge-full-now.patch
 License: GPL-2.0-only
 
 BuildRequires: kmod, bash, coreutils, tar, git-core, which
@@ -51,6 +54,9 @@ cd linux-pipa-%{_commit}
 %patch -P 3 -p1
 %patch -P 4 -p1
 %patch -P 5 -p1
+%patch -P 6 -p1
+%patch -P 7 -p1
+%patch -P 8 -p1
 cp %{SOURCE2} .config
 
 %build

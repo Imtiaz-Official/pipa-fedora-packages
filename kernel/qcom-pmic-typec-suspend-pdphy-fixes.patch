@@ -1,0 +1,431 @@
+diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.h b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.h
+index 3c75820..b59e951 100644
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.h
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.h
+@@ -13,13 +13,24 @@ struct pmic_typec {
+ 	struct pmic_typec_pdphy	*pmic_typec_pdphy;
+ 	struct pmic_typec_port	*pmic_typec_port;
+ 
++	/* system suspend bookkeeping, see qcom_pmic_typec_pm_ops */
++	struct regmap		*regmap;
++	u32			port_base;
++	u32			pdphy_base;
++	u8			port_irq_mask;
++	u8			pdphy_irq_mask;
++	u8			port_latched;
++	u8			pdphy_latched;
++
+ 	int (*pdphy_start)(struct pmic_typec *tcpm,
+ 			   struct tcpm_port *tcpm_port);
+ 	void (*pdphy_stop)(struct pmic_typec *tcpm);
++	void (*pdphy_resume)(struct pmic_typec *tcpm);
+ 
+ 	int (*port_start)(struct pmic_typec *tcpm,
+ 			  struct tcpm_port *tcpm_port);
+ 	void (*port_stop)(struct pmic_typec *tcpm);
++	void (*port_resume)(struct pmic_typec *tcpm);
+ };
+ 
+ #define tcpc_to_tcpm(_tcpc_) container_of(_tcpc_, struct pmic_typec, tcpc)
+diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.c
+index 3766790..41bf4f8 100644
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.c
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec.c
+@@ -11,6 +11,7 @@
+ #include <linux/of.h>
+ #include <linux/of_graph.h>
+ #include <linux/platform_device.h>
++#include <linux/pm.h>
+ #include <linux/regmap.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/slab.h>
+@@ -43,7 +44,7 @@ static int qcom_pmic_typec_probe(struct platform_device *pdev)
+ 	struct regmap *regmap;
+ 	struct auxiliary_device *bridge_dev;
+ 	u32 base;
+-	int ret;
++	int i, ret;
+ 
+ 	res = of_device_get_match_data(dev);
+ 	if (!res)
+@@ -66,6 +67,11 @@ static int qcom_pmic_typec_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	tcpm->regmap = regmap;
++	tcpm->port_base = base;
++	for (i = 0; i < res->port_res->nr_irqs; i++)
++		tcpm->port_irq_mask |= BIT(res->port_res->irq_params[i].virq);
++
+ 	ret = qcom_pmic_typec_port_probe(pdev, tcpm,
+ 					 res->port_res, regmap, base);
+ 	if (ret)
+@@ -76,6 +82,10 @@ static int qcom_pmic_typec_probe(struct platform_device *pdev)
+ 		if (ret)
+ 			return ret;
+ 
++		tcpm->pdphy_base = base;
++		for (i = 0; i < res->pdphy_res->nr_irqs; i++)
++			tcpm->pdphy_irq_mask |= BIT(res->pdphy_res->irq_params[i].virq);
++
+ 		ret = qcom_pmic_typec_pdphy_probe(pdev, tcpm,
+ 						  res->pdphy_res, regmap, base);
+ 		if (ret)
+@@ -140,6 +150,57 @@ static void qcom_pmic_typec_remove(struct platform_device *pdev)
+ 	fwnode_handle_put(tcpm->tcpc.fwnode);
+ }
+ 
++/*
++ * spmi-pmic-arb carries IRQCHIP_MASK_ON_SUSPEND and clears LATCHED status on
++ * unmask: edges (PD RX frames, CC/VBUS transitions) arriving during s2idle
++ * never fire IRQs and can leave RX_ACKNOWLEDGE stuck owned by software (-EBUSY
++ * on every subsequent TX until replug). Drain any pending RX frame and ask
++ * TCPM to recheck VBUS and CC once devices resume.
++ */
++#define QPNPINT_REG_LATCHED_STS		0x18
++
++static int qcom_pmic_typec_resume_noirq(struct device *dev)
++{
++	struct pmic_typec *tcpm = dev_get_drvdata(dev);
++	unsigned int val;
++
++	tcpm->port_latched = 0;
++	tcpm->pdphy_latched = 0;
++
++	if (!regmap_read(tcpm->regmap,
++			 tcpm->port_base + QPNPINT_REG_LATCHED_STS, &val))
++		tcpm->port_latched = val & tcpm->port_irq_mask;
++
++	if (tcpm->pdphy_base &&
++	    !regmap_read(tcpm->regmap,
++			 tcpm->pdphy_base + QPNPINT_REG_LATCHED_STS, &val))
++		tcpm->pdphy_latched = val & tcpm->pdphy_irq_mask;
++
++	return 0;
++}
++
++static void qcom_pmic_typec_complete(struct device *dev)
++{
++	struct pmic_typec *tcpm = dev_get_drvdata(dev);
++
++	if (tcpm->port_latched || tcpm->pdphy_latched)
++		dev_info(dev, "interrupts latched during suspend: typec 0x%02x pdphy 0x%02x\n",
++			 tcpm->port_latched, tcpm->pdphy_latched);
++	tcpm->port_latched = 0;
++	tcpm->pdphy_latched = 0;
++
++	if (tcpm->pdphy_resume)
++		tcpm->pdphy_resume(tcpm);
++
++	if (tcpm->port_resume)
++		tcpm->port_resume(tcpm);
++}
++
++static const struct dev_pm_ops qcom_pmic_typec_pm_ops = {
++	.resume_noirq = pm_sleep_ptr(qcom_pmic_typec_resume_noirq),
++	.complete = pm_sleep_ptr(qcom_pmic_typec_complete),
++};
++
+ static const struct pmic_typec_resources pm8150b_typec_res = {
+ 	.pdphy_res = &pm8150b_pdphy_res,
+ 	.port_res = &pm8150b_port_res,
+@@ -161,6 +222,7 @@ static struct platform_driver qcom_pmic_typec_driver = {
+ 	.driver = {
+ 		.name = "qcom,pmic-typec",
+ 		.of_match_table = qcom_pmic_typec_table,
++		.pm = pm_sleep_ptr(&qcom_pmic_typec_pm_ops),
+ 	},
+ 	.probe = qcom_pmic_typec_probe,
+ 	.remove = qcom_pmic_typec_remove,
+diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c
+index c8b1463..de96e46 100644
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_pdphy.c
+@@ -102,6 +102,10 @@ struct pmic_typec_pdphy {
+ 	struct work_struct		receive_work;
+ 	struct regulator		*vdd_pdphy;
+ 	spinlock_t			lock;		/* Register atomicity */
++	bool				started;
++	bool				rx_on;
++	bool				rx_enabled;
++	u8				msg_config_roles;
+ };
+ 
+ static void qcom_pmic_typec_pdphy_reset_on(struct pmic_typec_pdphy *pmic_typec_pdphy)
+@@ -200,8 +204,9 @@ qcom_pmic_typec_pdphy_pd_transmit_signal(struct pmic_typec_pdphy *pmic_typec_pdp
+ 	else
+ 		val |= TX_CONTROL_RETRY_COUNT(3);
+ 
+-	if (type == TCPC_TX_CABLE_RESET || type == TCPC_TX_HARD_RESET)
+-		val |= TX_CONTROL_FRAME_TYPE(1);
++	/* FRAME_TYPE(1) is Cable Reset; Hard Reset uses FRAME_TYPE(0) */
++	if (type == TCPC_TX_CABLE_RESET)
++		val |= TX_CONTROL_FRAME_TYPE_CABLE_RESET;
+ 
+ 	ret = regmap_write(pmic_typec_pdphy->regmap,
+ 			   pmic_typec_pdphy->base + USB_PDPHY_TX_CONTROL_REG, val);
+@@ -328,12 +333,24 @@ static void qcom_pmic_typec_pdphy_pd_receive(struct pmic_typec_pdphy *pmic_typec
+ {
+ 	struct device *dev = pmic_typec_pdphy->dev;
+ 	struct pd_message msg;
+-	unsigned int size, rx_status;
++	unsigned int token, size, rx_status;
+ 	unsigned long flags;
+ 	int ret;
+ 
+ 	spin_lock_irqsave(&pmic_typec_pdphy->lock, flags);
+ 
++	ret = regmap_read(pmic_typec_pdphy->regmap,
++			  pmic_typec_pdphy->base + USB_PDPHY_RX_ACKNOWLEDGE_REG,
++			  &token);
++	if (ret)
++		goto done;
++
++	if (!(token & RX_BUFFER_TOKEN)) {
++		dev_dbg(dev, "pd_receive: buffer already consumed\n");
++		ret = -ENOENT;
++		goto done;
++	}
++
+ 	ret = regmap_read(pmic_typec_pdphy->regmap,
+ 			  pmic_typec_pdphy->base + USB_PDPHY_RX_SIZE_REG, &size);
+ 	if (ret)
+@@ -341,7 +358,10 @@ static void qcom_pmic_typec_pdphy_pd_receive(struct pmic_typec_pdphy *pmic_typec
+ 
+ 	/* Hardware requires +1 of the real read value to be passed */
+ 	if (size < 1 || size > sizeof(msg.payload) + 1) {
+-		dev_dbg(dev, "pd_receive: invalid size %d\n", size);
++		dev_warn(dev, "pd_receive: invalid size %d, frame dropped\n", size);
++		regmap_write(pmic_typec_pdphy->regmap,
++			     pmic_typec_pdphy->base + USB_PDPHY_RX_ACKNOWLEDGE_REG, 0);
++		ret = -EINVAL;
+ 		goto done;
+ 	}
+ 
+@@ -376,11 +396,11 @@ static irqreturn_t qcom_pmic_typec_pdphy_isr(int irq, void *dev_id)
+ {
+ 	struct pmic_typec_pdphy_irq_data *irq_data = dev_id;
+ 	struct pmic_typec_pdphy *pmic_typec_pdphy = irq_data->pmic_typec_pdphy;
+-	struct device *dev = pmic_typec_pdphy->dev;
+ 
+ 	switch (irq_data->virq) {
+ 	case PMIC_PDPHY_SIG_TX_IRQ:
+-		dev_err(dev, "isr: tx_sig\n");
++		tcpm_pd_transmit_complete(pmic_typec_pdphy->tcpm_port,
++					  TCPC_TX_SUCCESS);
+ 		break;
+ 	case PMIC_PDPHY_SIG_RX_IRQ:
+ 		schedule_work(&pmic_typec_pdphy->reset_work);
+@@ -405,17 +425,37 @@ static irqreturn_t qcom_pmic_typec_pdphy_isr(int irq, void *dev_id)
+ 	return IRQ_HANDLED;
+ }
+ 
++static int pmic_typec_pdphy_reset(struct pmic_typec_pdphy *pmic_typec_pdphy);
++
+ static int qcom_pmic_typec_pdphy_set_pd_rx(struct tcpc_dev *tcpc, bool on)
+ {
+ 	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
+ 	struct pmic_typec_pdphy *pmic_typec_pdphy = tcpm->pmic_typec_pdphy;
+ 	unsigned long flags;
++	bool need_reset;
+ 	int ret;
+ 
++	spin_lock_irqsave(&pmic_typec_pdphy->lock, flags);
++	need_reset = on && !pmic_typec_pdphy->rx_enabled;
++	pmic_typec_pdphy->rx_enabled = on;
++	spin_unlock_irqrestore(&pmic_typec_pdphy->lock, flags);
++
++	if (need_reset) {
++		ret = pmic_typec_pdphy_reset(pmic_typec_pdphy);
++		if (ret) {
++			spin_lock_irqsave(&pmic_typec_pdphy->lock, flags);
++			pmic_typec_pdphy->rx_enabled = false;
++			spin_unlock_irqrestore(&pmic_typec_pdphy->lock, flags);
++			return ret;
++		}
++	}
++
+ 	spin_lock_irqsave(&pmic_typec_pdphy->lock, flags);
+ 
+ 	ret = regmap_write(pmic_typec_pdphy->regmap,
+ 			   pmic_typec_pdphy->base + USB_PDPHY_RX_ACKNOWLEDGE_REG, !on);
++	if (!ret)
++		pmic_typec_pdphy->rx_on = on;
+ 
+ 	spin_unlock_irqrestore(&pmic_typec_pdphy->lock, flags);
+ 
+@@ -424,6 +464,41 @@ static int qcom_pmic_typec_pdphy_set_pd_rx(struct tcpc_dev *tcpc, bool on)
+ 	return ret;
+ }
+ 
++static void qcom_pmic_typec_pdphy_resume(struct pmic_typec *tcpm)
++{
++	struct pmic_typec_pdphy *pmic_typec_pdphy = tcpm->pmic_typec_pdphy;
++	struct device *dev = pmic_typec_pdphy->dev;
++	u8 hdr[2] = { 0, 0 };
++	unsigned int token;
++	unsigned long flags;
++	bool pending;
++	int ret;
++
++	if (!pmic_typec_pdphy->started)
++		return;
++
++	spin_lock_irqsave(&pmic_typec_pdphy->lock, flags);
++
++	ret = regmap_read(pmic_typec_pdphy->regmap,
++			  pmic_typec_pdphy->base + USB_PDPHY_RX_ACKNOWLEDGE_REG,
++			  &token);
++	pending = !ret && pmic_typec_pdphy->rx_on && (token & RX_BUFFER_TOKEN);
++	if (pending)
++		regmap_bulk_read(pmic_typec_pdphy->regmap,
++				 pmic_typec_pdphy->base + USB_PDPHY_RX_BUFFER_REG,
++				 hdr, sizeof(hdr));
++
++	spin_unlock_irqrestore(&pmic_typec_pdphy->lock, flags);
++
++	if (!pending)
++		return;
++
++	dev_info(dev, "PD message (header 0x%02x%02x) received during suspend, delivering now\n",
++		 hdr[1], hdr[0]);
++
++	qcom_pmic_typec_pdphy_pd_receive(pmic_typec_pdphy);
++}
++
+ static int qcom_pmic_typec_pdphy_set_roles(struct tcpc_dev *tcpc, bool attached,
+ 					   enum typec_role power_role,
+ 					   enum typec_data_role data_role)
+@@ -432,16 +507,20 @@ static int qcom_pmic_typec_pdphy_set_roles(struct tcpc_dev *tcpc, bool attached,
+ 	struct pmic_typec_pdphy *pmic_typec_pdphy = tcpm->pmic_typec_pdphy;
+ 	struct device *dev = pmic_typec_pdphy->dev;
+ 	unsigned long flags;
++	u8 roles;
+ 	int ret;
+ 
++	roles = (data_role == TYPEC_HOST ? MSG_CONFIG_PORT_DATA_ROLE : 0) |
++		(power_role == TYPEC_SOURCE ? MSG_CONFIG_PORT_POWER_ROLE : 0);
++
+ 	spin_lock_irqsave(&pmic_typec_pdphy->lock, flags);
+ 
++	pmic_typec_pdphy->msg_config_roles = roles;
+ 	ret = regmap_update_bits(pmic_typec_pdphy->regmap,
+ 				 pmic_typec_pdphy->base + USB_PDPHY_MSG_CONFIG_REG,
+ 				 MSG_CONFIG_PORT_DATA_ROLE |
+ 				 MSG_CONFIG_PORT_POWER_ROLE,
+-				 (data_role == TYPEC_HOST ? MSG_CONFIG_PORT_DATA_ROLE : 0) |
+-				 (power_role == TYPEC_SOURCE ? MSG_CONFIG_PORT_POWER_ROLE : 0));
++				 roles);
+ 
+ 	spin_unlock_irqrestore(&pmic_typec_pdphy->lock, flags);
+ 
+@@ -455,11 +534,15 @@ static int qcom_pmic_typec_pdphy_enable(struct pmic_typec_pdphy *pmic_typec_pdph
+ {
+ 	struct device *dev = pmic_typec_pdphy->dev;
+ 	int ret;
++	u8 roles = READ_ONCE(pmic_typec_pdphy->msg_config_roles);
+ 
+-	/* PD 2.0, DR=TYPEC_DEVICE, PR=TYPEC_SINK */
++	/* PD 2.0, preserving current port data and power roles */
+ 	ret = regmap_update_bits(pmic_typec_pdphy->regmap,
+ 				 pmic_typec_pdphy->base + USB_PDPHY_MSG_CONFIG_REG,
+-				 MSG_CONFIG_SPEC_REV_MASK, PD_REV20);
++				 MSG_CONFIG_SPEC_REV_MASK |
++				 MSG_CONFIG_PORT_DATA_ROLE |
++				 MSG_CONFIG_PORT_POWER_ROLE,
++				 PD_REV20 | roles);
+ 	if (ret)
+ 		goto done;
+ 
+@@ -528,6 +611,8 @@ static int qcom_pmic_typec_pdphy_start(struct pmic_typec *tcpm,
+ 	for (i = 0; i < pmic_typec_pdphy->nr_irqs; i++)
+ 		enable_irq(pmic_typec_pdphy->irq_data[i].irq);
+ 
++	pmic_typec_pdphy->started = true;
++
+ 	return 0;
+ 
+ err_disable_vdd_pdhy:
+@@ -541,6 +626,8 @@ static void qcom_pmic_typec_pdphy_stop(struct pmic_typec *tcpm)
+ 	struct pmic_typec_pdphy *pmic_typec_pdphy = tcpm->pmic_typec_pdphy;
+ 	int i;
+ 
++	pmic_typec_pdphy->started = false;
++
+ 	for (i = 0; i < pmic_typec_pdphy->nr_irqs; i++)
+ 		disable_irq(pmic_typec_pdphy->irq_data[i].irq);
+ 
+@@ -610,6 +697,7 @@ int qcom_pmic_typec_pdphy_probe(struct platform_device *pdev,
+ 
+ 	tcpm->pdphy_start = qcom_pmic_typec_pdphy_start;
+ 	tcpm->pdphy_stop = qcom_pmic_typec_pdphy_stop;
++	tcpm->pdphy_resume = qcom_pmic_typec_pdphy_resume;
+ 
+ 	return 0;
+ }
+diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
+index 8051eaa..5ee72e1 100644
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
+@@ -181,6 +181,7 @@ struct pmic_typec_port {
+ 	struct delayed_work		cc_debounce_dwork;
+ 
+ 	spinlock_t			lock;	/* Register atomicity */
++	bool				started;
+ };
+ 
+ static const char * const typec_cc_status_name[] = {
+@@ -669,8 +670,8 @@ static int qcom_pmic_typec_port_start(struct pmic_typec *tcpm,
+ 	if (ret)
+ 		goto done;
+ 
+-	/* Set CC threshold to 1.6 Volts | tPDdebounce = 10-20ms */
+-	mask = SEL_SRC_UPPER_REF | USE_TPD_FOR_EXITING_ATTACHSRC;
++	/* Set CC threshold to 1.6 V, tPDdebounce 10-20 ms, exit SNK by CC so vSafe0V on Hard Reset stays attached */
++	mask = SEL_SRC_UPPER_REF | USE_TPD_FOR_EXITING_ATTACHSRC | EXIT_SNK_BASED_ON_CC;
+ 	ret = regmap_update_bits(pmic_typec_port->regmap,
+ 				 pmic_typec_port->base + TYPEC_EXIT_STATE_CFG_REG,
+ 				 mask, mask);
+@@ -682,6 +683,8 @@ static int qcom_pmic_typec_port_start(struct pmic_typec *tcpm,
+ 	for (i = 0; i < pmic_typec_port->nr_irqs; i++)
+ 		enable_irq(pmic_typec_port->irq_data[i].irq);
+ 
++	pmic_typec_port->started = true;
++
+ done:
+ 	return ret;
+ }
+@@ -691,10 +694,25 @@ static void qcom_pmic_typec_port_stop(struct pmic_typec *tcpm)
+ 	struct pmic_typec_port *pmic_typec_port = tcpm->pmic_typec_port;
+ 	int i;
+ 
++	pmic_typec_port->started = false;
++
+ 	for (i = 0; i < pmic_typec_port->nr_irqs; i++)
+ 		disable_irq(pmic_typec_port->irq_data[i].irq);
+ }
+ 
++static void qcom_pmic_typec_port_resume(struct pmic_typec *tcpm)
++{
++	struct pmic_typec_port *pmic_typec_port = tcpm->pmic_typec_port;
++
++	if (!pmic_typec_port->started)
++		return;
++
++	tcpm_vbus_change(pmic_typec_port->tcpm_port);
++
++	if (!pmic_typec_port->debouncing_cc)
++		tcpm_cc_change(pmic_typec_port->tcpm_port);
++}
++
+ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
+ 			       struct pmic_typec *tcpm,
+ 			       const struct pmic_typec_port_resources *res,
+@@ -766,6 +784,7 @@ int qcom_pmic_typec_port_probe(struct platform_device *pdev,
+ 
+ 	tcpm->port_start = qcom_pmic_typec_port_start;
+ 	tcpm->port_stop = qcom_pmic_typec_port_stop;
++	tcpm->port_resume = qcom_pmic_typec_port_resume;
+ 
+ 	return 0;
+ }
