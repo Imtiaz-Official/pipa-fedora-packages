@@ -1,0 +1,114 @@
+diff --git a/drivers/input/keyboard/nanosic_803.c b/drivers/input/keyboard/nanosic_803.c
+index 83897f5..236cff7 100644
+--- a/drivers/input/keyboard/nanosic_803.c
++++ b/drivers/input/keyboard/nanosic_803.c
+@@ -214,7 +214,9 @@ struct nanosic_803_priv {
+ 	struct regulator *vdd_3v3;
+ 	struct workqueue_struct	*wq;
+ 	struct work_struct led_work;
++	struct work_struct resume_work;
+ 	struct delayed_work led_blink_work;
++	bool irq_disabled;
+ 	struct timer_list finger_timer;
+ 	struct mutex i2c_mutex;
+ 	unsigned int irq_number;
+@@ -321,7 +323,7 @@ static int nanosic_send_command(struct nanosic_803_priv *nanosic_dev, char *cmd,
+ static void nanosic_803_wakeup(struct nanosic_803_priv *nanosic_dev)
+ {
+ 	int level;
+-	int retry = 2;
++	int retry = 16;
+ 
+ 	level = gpiod_get_value_cansleep(nanosic_dev->irq_gpio);
+ 
+@@ -330,21 +332,21 @@ static void nanosic_803_wakeup(struct nanosic_803_priv *nanosic_dev)
+ 
+ 	if (level > 0) {
+ 		dev_dbg(nanosic_dev->dev, "Chip is asleep (IRQ level=%d), waking up...\n", level);
+-		mdelay(25);
++		msleep(20);
+ 		while (retry--) {
+ 			dev_dbg(nanosic_dev->dev, "sleep pin: %d\n", gpiod_get_value(nanosic_dev->sleep_gpio));
+ 			if (gpiod_get_value_cansleep(nanosic_dev->irq_gpio) <= 0) {
+ 				dev_dbg(nanosic_dev->dev, "Wake up successful.\n");
+ 				return;
+ 			}
+-			mdelay(1);
++			msleep(5);
+ 		}
+ 
+-		dev_err(nanosic_dev->dev, "Failed to wake up chip, resetting...\n");
++		dev_dbg(nanosic_dev->dev, "Failed to wake up chip, resetting...\n");
+ 		gpiod_set_value_cansleep(nanosic_dev->reset_gpio, 1);
+-		mdelay(100);
++		msleep(100);
+ 		gpiod_set_value_cansleep(nanosic_dev->reset_gpio, 0);
+-		mdelay(500);
++		msleep(150);
+ 		dev_dbg(nanosic_dev->dev, "reset pin: %d, sleep pin: %d\n", gpiod_get_value(nanosic_dev->reset_gpio), gpiod_get_value(nanosic_dev->sleep_gpio));
+ 	}
+ }
+@@ -885,6 +887,20 @@ static void nanosic_803_reset(struct nanosic_803_priv *nanosic_dev)
+ 	gpiod_set_value(nanosic_dev->sleep_gpio, 0);
+ }
+ 
++static void nanosic_803_resume_work(struct work_struct *work)
++{
++	struct nanosic_803_priv *nanosic_dev =
++		container_of(work, struct nanosic_803_priv, resume_work);
++
++	nanosic_803_reset(nanosic_dev);
++	nanosic_803_wakeup(nanosic_dev);
++
++	if (nanosic_dev->irq_disabled) {
++		nanosic_dev->irq_disabled = false;
++		enable_irq(nanosic_dev->irq_number);
++	}
++}
++
+ static int hex_str_to_bin(u8 *bin, const char *hex, size_t *bin_len)
+ {
+ 	size_t hex_len = strlen(hex);
+@@ -1073,6 +1089,7 @@ static int nanosic_803_probe(struct i2c_client *client)
+ 
+ 	nanosic_dev->wq = create_singlethread_workqueue("nanosic_wq");
+ 	INIT_WORK(&nanosic_dev->led_work, nanosic_sync_caps_led);
++	INIT_WORK(&nanosic_dev->resume_work, nanosic_803_resume_work);
+ 	INIT_DELAYED_WORK(&nanosic_dev->led_blink_work, nanosic_led_blink_worker);
+ 
+ 	// Get GPIOs
+@@ -1196,6 +1213,7 @@ static void nanosic_803_remove(struct i2c_client *client)
+ 
+ 	nanosic_debugfs_remove(nanosic_dev);
+ 
++	cancel_work_sync(&nanosic_dev->resume_work);
+ 	cancel_delayed_work_sync(&nanosic_dev->led_blink_work);
+ 	cancel_work_sync(&nanosic_dev->led_work);
+ 	destroy_workqueue(nanosic_dev->wq);
+@@ -1222,6 +1240,12 @@ static int nanosic_803_suspend(struct device *dev)
+ 	struct nanosic_803_priv *nanosic_dev = dev_get_drvdata(dev);
+ 	int ret;
+ 
++	cancel_work_sync(&nanosic_dev->resume_work);
++	if (!nanosic_dev->irq_disabled) {
++		disable_irq(nanosic_dev->irq_number);
++		nanosic_dev->irq_disabled = true;
++	}
++
+ 	// Actually de-init device
+ 	gpiod_set_value(nanosic_dev->reset_gpio, 1);
+ 	gpiod_set_value(nanosic_dev->sleep_gpio, 1);
+@@ -1262,11 +1286,8 @@ static int nanosic_803_resume(struct device *dev)
+ 		return ret;
+ 	}
+ 
+-	// Reset the chip
+-	nanosic_803_reset(nanosic_dev);
+-
+-	// Wake up the chip
+-	nanosic_803_wakeup(nanosic_dev);
++	/* Re-init the MCU off the synchronous PM resume path to avoid ~700ms wake stalls. */
++	queue_work(nanosic_dev->wq, &nanosic_dev->resume_work);
+ 
+ 	return 0;
+ }
