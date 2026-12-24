@@ -122,7 +122,7 @@ index 198d295..2bcd79d 100644
  	ret = mipi_dsi_picture_parameter_set(dsi, &pps);
  	if (ret < 0) {
  		dev_err(panel->dev, "failed to transmit PPS: %d\n", ret);
-@@ -476,12 +504,133 @@ static int nt36532_unprepare(struct drm_panel *panel)
+@@ -476,12 +504,134 @@ static int nt36532_unprepare(struct drm_panel *panel)
  	return 0;
  }
  
@@ -191,8 +191,9 @@ index 198d295..2bcd79d 100644
 +			mode->htotal += delta;
 +			break;
 +		case 144:
-+			nt36532_set_vendor_timing(mode, 50, 26);
-+			mode->clock = (1946UL * 3122 * 144) / 1000;
++			/* Keep 120 Hz porches; only scale clock so DSI HFP stays intact */
++			mode->clock = (unsigned long)nt36532_mode_120.htotal *
++				      nt36532_mode_120.vtotal * 144 / 1000;
 +			break;
 +		default:
 +			total = nt36532_mode_120.vtotal * NT36532_DEFAULT_FPS /
@@ -260,7 +261,7 @@ index 198d295..2bcd79d 100644
  }
  
  static const struct drm_panel_funcs nt36532_panel_funcs = {
-@@ -490,6 +639,7 @@ static const struct drm_panel_funcs nt36532_panel_funcs = {
+@@ -490,6 +640,7 @@ static const struct drm_panel_funcs nt36532_panel_funcs = {
  	.disable = nt36532_disable,
  	.unprepare = nt36532_unprepare,
  	.get_modes = nt36532_get_modes,
