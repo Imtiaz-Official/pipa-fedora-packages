@@ -1,6 +1,6 @@
 Name: pipa-kernel-flasher-hook
 Version: 1.4
-Release: 1
+Release: 2
 Summary: Slot-safe kernel flasher hook for the Xiaomi Pad 6
 Source1: 99-android-boot.install
 License: MIT
