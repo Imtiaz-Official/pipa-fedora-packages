@@ -1,0 +1,414 @@
+diff --git a/drivers/power/supply/bq25970_charger.c b/drivers/power/supply/bq25970_charger.c
+index fd25923..2a64a53 100644
+--- a/drivers/power/supply/bq25970_charger.c
++++ b/drivers/power/supply/bq25970_charger.c
+@@ -34,6 +34,9 @@
+ #include <linux/debugfs.h>
+ #include <linux/bitops.h>
+ #include <linux/math64.h>
++#include <linux/workqueue.h>
++
++#define BQ_TCPM_PSY_PPS_ONLINE	2
+ #include <asm/neon.h>
+ #include "bq25970_reg.h"
+ /*#include "bq2597x.h"*/
+@@ -317,8 +320,8 @@ struct bq2597x {
+ 	struct power_supply *fc2_psy;
+ 	struct power_supply *typec_psy;
+ 
+-    struct notifier_block nb;
+-    //struct delayed_work status_changed_work;
++	struct notifier_block nb;
++	struct work_struct psy_work;
+ };
+ 
+ static int bq2597x_set_acovp_th(struct bq2597x *bq, int threshold);
+@@ -945,7 +948,7 @@ static int bq2597x_set_adc_scanrate(struct bq2597x *bq, bool oneshot)
+ 	val <<= BQ2597X_ADC_RATE_SHIFT;
+ 
+ 	ret = bq2597x_update_bits(bq, BQ2597X_REG_14,
+-				BQ2597X_ADC_EN_MASK, val);
++				BQ2597X_ADC_RATE_MASK, val);
+ 	return ret;
+ }
+ 
+@@ -1429,10 +1432,10 @@ static int bq2597x_init_adc(struct bq2597x *bq)
+ 	bq2597x_set_adc_scan(bq, ADC_VBUS, true);
+ 	bq2597x_set_adc_scan(bq, ADC_VOUT, false);
+ 	bq2597x_set_adc_scan(bq, ADC_VBAT, true);
+-	bq2597x_set_adc_scan(bq, ADC_IBAT, false);
++	bq2597x_set_adc_scan(bq, ADC_IBAT, true);
+ 	bq2597x_set_adc_scan(bq, ADC_TBUS, false);
+ 	bq2597x_set_adc_scan(bq, ADC_TBAT, false);
+-	bq2597x_set_adc_scan(bq, ADC_TDIE, false);
++	bq2597x_set_adc_scan(bq, ADC_TDIE, true);
+ 	bq2597x_set_adc_scan(bq, ADC_VAC, true);
+ 
+ 	if (bq->chip_vendor == SC8551)
+@@ -1623,9 +1626,141 @@ static const struct attribute_group bq2597x_attr_group = {
+ 	.attrs = bq2597x_attributes,
+ };
+ 
++static int bq2597x_get_adc_data(struct bq2597x *bq, int channel, int *result)
++{
++	u8 reg_hi, hi, lo;
++	s32 raw;
++	int ret;
++
++	switch (channel) {
++	case ADC_IBUS:
++		reg_hi = BQ2597X_REG_16;
++		break;
++	case ADC_VBUS:
++		reg_hi = BQ2597X_REG_18;
++		break;
++	case ADC_VAC:
++		reg_hi = BQ2597X_REG_1A;
++		break;
++	case ADC_VOUT:
++		reg_hi = BQ2597X_REG_1C;
++		break;
++	case ADC_VBAT:
++		reg_hi = BQ2597X_REG_1E;
++		break;
++	case ADC_IBAT:
++		reg_hi = BQ2597X_REG_20;
++		break;
++	case ADC_TDIE:
++		reg_hi = BQ2597X_REG_26;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	ret = bq2597x_read_byte(bq, reg_hi, &hi);
++	if (ret)
++		return ret;
++	ret = bq2597x_read_byte(bq, reg_hi + 1, &lo);
++	if (ret)
++		return ret;
++
++	raw = ((hi & 0x7F) << 8) | lo;
++	if (hi & 0x80)
++		raw = -raw;
++
++	switch (channel) {
++	case ADC_IBUS:
++		*result = (bq->chip_vendor == SC8551) ?
++			  (int)div_s64((s64)raw * 15625, 10) : raw * 1000;
++		break;
++	case ADC_IBAT:
++		*result = (bq->chip_vendor == SC8551) ?
++			  (int)div_s64((s64)raw * 31250, 10) : raw * 1000;
++		break;
++	case ADC_VBUS:
++		*result = (bq->chip_vendor == SC8551) ? raw * 3750 : raw * 1000;
++		break;
++	case ADC_VAC:
++		*result = (bq->chip_vendor == SC8551) ? raw * 5000 : raw * 1000;
++		break;
++	case ADC_VOUT:
++		*result = (bq->chip_vendor == SC8551) ? raw * 1250 : raw * 1000;
++		break;
++	case ADC_VBAT:
++		*result = (bq->chip_vendor == SC8551) ?
++			  (int)div_s64((s64)raw * 12575, 10) : raw * 1000;
++		break;
++	case ADC_TDIE:
++		*result = raw * 5;
++		break;
++	default:
++		*result = raw;
++		break;
++	}
++
++	return 0;
++}
++
++static int bq2597x_set_pps_charge(struct bq2597x *bq, bool enable)
++{
++	union power_supply_propval pval;
++	int vbus_uv = 0, vbat_uv = 0;
++	int ret;
++
++	if (!enable) {
++		ret = bq2597x_enable_charge(bq, false);
++		bq2597x_check_charge_enabled(bq, &bq->charge_enabled);
++		return ret;
++	}
++
++	if (!bq->typec_psy)
++		bq->typec_psy = power_supply_get_by_name(
++			"tcpm-source-psy-c440000.spmi:pmic@2:typec@1500");
++	if (!bq->typec_psy || IS_ERR(bq->typec_psy)) {
++		bq->typec_psy = NULL;
++		return -ENODEV;
++	}
++
++	ret = power_supply_get_property(bq->typec_psy, POWER_SUPPLY_PROP_ONLINE, &pval);
++	if (ret < 0 || pval.intval != BQ_TCPM_PSY_PPS_ONLINE)
++		return -EPERM;
++
++	ret = power_supply_get_property(bq->typec_psy, POWER_SUPPLY_PROP_VOLTAGE_NOW, &pval);
++	if (ret < 0 || pval.intval < 6500000 || pval.intval > 10500000)
++		return -EINVAL;
++
++	if (!bq->usb_present)
++		bq2597x_set_present(bq, true);
++
++	ret = bq2597x_get_adc_data(bq, ADC_VBUS, &vbus_uv);
++	if (ret < 0)
++		return ret;
++	ret = bq2597x_get_adc_data(bq, ADC_VBAT, &vbat_uv);
++	if (ret < 0)
++		return ret;
++
++	/* 2:1 charge pump requires VBUS near 2 * VBAT before switching */
++	if (vbat_uv < 3000000 || vbus_uv < (2 * vbat_uv - 200000) ||
++	    vbus_uv > (2 * vbat_uv + 1200000)) {
++		bq_err("unsafe VBUS=%d uV for VBAT=%d uV, refusing enable\n",
++		       vbus_uv, vbat_uv);
++		return -EINVAL;
++	}
++
++	ret = bq2597x_enable_charge(bq, true);
++	bq2597x_check_charge_enabled(bq, &bq->charge_enabled);
++	return ret;
++}
++
+ static enum power_supply_property bq2597x_charger_props[] = {
+ 	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_ONLINE,
+ 	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
++	POWER_SUPPLY_PROP_TEMP,
+ 	POWER_SUPPLY_PROP_MODEL_NAME,
+ };
+ static void bq2597x_check_fault_status(struct bq2597x *bq);
+@@ -1635,33 +1770,67 @@ static int bq2597x_charger_get_property(struct power_supply *psy,
+ 				union power_supply_propval *val)
+ {
+ 	struct bq2597x *bq = power_supply_get_drvdata(psy);
+-	bool result;
++	bool result = false;
++	int adc_val = 0;
+ 	int ret;
+ 
+ 	switch (psp) {
++	case POWER_SUPPLY_PROP_ONLINE:
++		ret = bq2597x_check_charge_enabled(bq, &result);
++		if (ret)
++			return ret;
++		bq->charge_enabled = result;
++		val->intval = result ? 1 : 0;
++		break;
+ 	case POWER_SUPPLY_PROP_STATUS:
+-		bq2597x_check_charge_enabled(bq, &result);
+-		val->intval = result;
++		ret = bq2597x_check_charge_enabled(bq, &result);
++		if (ret)
++			return ret;
++		bq->charge_enabled = result;
++		if (result)
++			val->intval = POWER_SUPPLY_STATUS_CHARGING;
++		else if (bq->usb_present)
++			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
++		else
++			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+ 		break;
+ 	case POWER_SUPPLY_PROP_PRESENT:
+ 		val->intval = bq->usb_present;
+ 		break;
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		ret = bq2597x_get_adc_data(bq, ADC_VBUS, &adc_val);
++		if (ret)
++			return ret;
++		val->intval = adc_val;
++		break;
++	case POWER_SUPPLY_PROP_CURRENT_NOW:
++		ret = bq2597x_get_adc_data(bq, ADC_IBUS, &adc_val);
++		if (ret)
++			return ret;
++		val->intval = adc_val;
++		break;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
++		ret = bq2597x_get_adc_data(bq, ADC_VBAT, &adc_val);
++		if (ret)
++			return ret;
++		val->intval = adc_val;
++		break;
++	case POWER_SUPPLY_PROP_TEMP:
++		ret = bq2597x_get_adc_data(bq, ADC_TDIE, &adc_val);
++		if (ret)
++			return ret;
++		val->intval = adc_val;
++		break;
+ 	case POWER_SUPPLY_PROP_MODEL_NAME:
+-		ret = bq2597x_get_work_mode(bq, &bq->mode);
+-		if (ret) {
+-			val->strval = "unknown";
+-		} else {
+-			if (bq->mode == BQ25970_ROLE_MASTER)
+-				val->strval = "bq2597x-master";
+-			else if (bq->mode == BQ25970_ROLE_SLAVE)
+-				val->strval = "bq2597x-slave";
+-			else
+-				val->strval = "bq2597x-standalone";
+-		}
++		if (bq->mode == BQ25970_ROLE_MASTER)
++			val->strval = "bq2597x-master";
++		else if (bq->mode == BQ25970_ROLE_SLAVE)
++			val->strval = "bq2597x-slave";
++		else
++			val->strval = "bq2597x-standalone";
+ 		break;
+ 	default:
+ 		return -EINVAL;
+-
+ 	}
+ 
+ 	return 0;
+@@ -1675,30 +1844,24 @@ static int bq2597x_charger_set_property(struct power_supply *psy,
+ 
+ 	switch (prop) {
+ 	case POWER_SUPPLY_PROP_PRESENT:
+-		bq2597x_set_present(bq, !!val->intval);
+-		break;
++		return bq2597x_set_present(bq, !!val->intval);
++	case POWER_SUPPLY_PROP_ONLINE:
++		return bq2597x_set_pps_charge(bq, !!val->intval);
+ 	default:
+ 		return -EINVAL;
+ 	}
+-
+-	return 0;
+ }
+ 
+ static int bq2597x_charger_is_writeable(struct power_supply *psy,
+ 				       enum power_supply_property prop)
+ {
+-	int ret;
+-
+ 	switch (prop) {
+-	//case POWER_SUPPLY_PROP_CHARGING_ENABLED:
+-	//case POWER_SUPPLY_PROP_TI_SET_BUS_PROTECTION_FOR_QC3:
+-	//	ret = 1;
+-	//	break;
++	case POWER_SUPPLY_PROP_ONLINE:
++	case POWER_SUPPLY_PROP_PRESENT:
++		return 1;
+ 	default:
+-		ret = 0;
+-		break;
++		return 0;
+ 	}
+-	return ret;
+ }
+ 
+ static int bq2597x_psy_register(struct bq2597x *bq)
+@@ -1899,32 +2062,43 @@ static struct of_device_id bq2597x_charger_match_table[] = {
+ };
+ MODULE_DEVICE_TABLE(of, bq2597x_charger_match_table);
+ 
+-static int bq2597x_notifier_call(struct notifier_block *nb,
+-		unsigned long val, void *v)
++static void bq2597x_psy_work_func(struct work_struct *work)
+ {
+-	struct bq2597x *chip = container_of(nb, struct bq2597x, nb);
+-	struct power_supply *psy = v;
++	struct bq2597x *chip = container_of(work, struct bq2597x, psy_work);
+ 	union power_supply_propval propval;
++	bool present;
++
++	if (!chip->typec_psy)
++		return;
+ 
+-	if (psy == chip->typec_psy) {
+-		power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &propval);
++	if (power_supply_get_property(chip->typec_psy, POWER_SUPPLY_PROP_ONLINE, &propval) < 0)
++		return;
+ 
+-		chip->charge_state = propval.intval;
+-        chip->usb_present = !!propval.intval;
++	chip->charge_state = propval.intval;
++	present = !!propval.intval;
+ 
+-		power_supply_changed(chip->fc2_psy);
++	if (present && !chip->usb_present)
++		bq2597x_set_present(chip, true);
++	else if (!present && chip->usb_present)
++		bq2597x_set_present(chip, false);
+ 
+-        if (chip->usb_present) {
+-            msleep(100);
+-			bq2597x_enable_charge(chip, true);
+-			bq2597x_check_charge_enabled(chip, &chip->charge_enabled);
+-        }
+-        else {
+-			bq2597x_enable_charge(chip, false);
+-			bq2597x_check_charge_enabled(chip, &chip->charge_enabled);
+-        }
++	if (propval.intval != BQ_TCPM_PSY_PPS_ONLINE) {
++		bq2597x_enable_charge(chip, false);
++		bq2597x_check_charge_enabled(chip, &chip->charge_enabled);
+ 	}
+ 
++	power_supply_changed(chip->fc2_psy);
++}
++
++static int bq2597x_notifier_call(struct notifier_block *nb,
++		unsigned long val, void *v)
++{
++	struct bq2597x *chip = container_of(nb, struct bq2597x, nb);
++	struct power_supply *psy = v;
++
++	if (psy == chip->typec_psy)
++		schedule_work(&chip->psy_work);
++
+ 	return NOTIFY_OK;
+ }
+ 
+@@ -1975,11 +2149,14 @@ static int bq2597x_charger_probe(struct i2c_client *client)
+ 	if (ret)
+ 		return -EIO;
+ 
++	INIT_WORK(&bq->psy_work, bq2597x_psy_work_func);
++
+ 	ret = bq2597x_init_device(bq);
+ 	if (ret) {
+ 		bq_err("Failed to init device\n");
+ 		return ret;
+ 	}
++	bq2597x_enable_charge(bq, false);
+ 
+ 	determine_initial_status(bq);
+ 
+@@ -2031,6 +2208,7 @@ static int bq2597x_charger_probe(struct i2c_client *client)
+ 				"Failed to register notifier: %d\n", ret);
+ 			return ret;
+ 		}
++		schedule_work(&bq->psy_work);
+ 	}
+ 
+ 	return 0;
+@@ -2097,6 +2275,10 @@ static void bq2597x_charger_remove(struct i2c_client *client)
+ {
+ 	struct bq2597x *bq = i2c_get_clientdata(client);
+ 
++	if (bq->typec_psy)
++		power_supply_unreg_notifier(&bq->nb);
++	cancel_work_sync(&bq->psy_work);
++	bq2597x_enable_charge(bq, false);
+ 	bq2597x_enable_adc(bq, false);
+ 
+ 	power_supply_unregister(bq->fc2_psy);
+@@ -2116,6 +2298,7 @@ static void bq2597x_charger_shutdown(struct i2c_client *client)
+ {
+ 	struct bq2597x *bq = i2c_get_clientdata(client);
+ 
++	bq2597x_enable_charge(bq, false);
+ 	bq2597x_enable_adc(bq, false);
+ }
+ 
