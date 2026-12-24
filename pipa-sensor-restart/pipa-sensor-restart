@@ -4,9 +4,9 @@ case "$1" in
     /usr/bin/systemd-run \
       --unit=pipa-sensor-restart --no-block \
       /bin/sh -c '
-        sleep 2
-        /usr/bin/systemctl restart iio-sensor-proxy.service
+        sleep 1
         /usr/bin/systemctl restart hexagonrpcd-sdsp.service
+        sleep 1
         /usr/bin/systemctl restart iio-sensor-proxy.service
       '
   ;;
