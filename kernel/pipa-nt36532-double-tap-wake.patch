@@ -1,0 +1,562 @@
+diff --git a/drivers/gpu/drm/panel/panel-novatek-nt36532.c b/drivers/gpu/drm/panel/panel-novatek-nt36532.c
+index c1f7388..265f0b7 100644
+--- a/drivers/gpu/drm/panel/panel-novatek-nt36532.c
++++ b/drivers/gpu/drm/panel/panel-novatek-nt36532.c
+@@ -20,6 +20,15 @@
+ #include <drm/display/drm_dsc_helper.h>
+ #include <drm/drm_edid.h>
+ 
++#if IS_ENABLED(CONFIG_TOUCHSCREEN_NT36523_SPI)
++extern bool nvt_ts_dt2w_enabled(void);
++#else
++static inline bool nvt_ts_dt2w_enabled(void)
++{
++	return false;
++}
++#endif
++
+ /*
+  * The panel has no EDID of its own. Describe the 1800x2880 panel with
+  * sRGB primaries, a PQ HDR static metadata block (420 nits peak) and the
+@@ -58,6 +67,7 @@ struct nt36532 {
+ 	struct regulator_bulk_data supplies[3];
+ 	struct gpio_desc *reset_gpio;
+ 	u8 display_maker;
++	bool dt2w_suspended;
+ };
+ 
+ static inline struct nt36532 *
+@@ -400,10 +410,25 @@ static int nt36532_prepare(struct drm_panel *panel)
+ 	struct drm_dsc_picture_parameter_set pps;
+ 	int ret;
+ 
+-	ret = regulator_bulk_enable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
+-	if (ret < 0) {
+-		dev_err(dev, "Failed to enable regulators: %d\n", ret);
+-		return ret;
++	if (ctx->dt2w_suspended) {
++		ret = regulator_enable(ctx->supplies[1].consumer);
++		if (ret < 0) {
++			dev_err(dev, "Failed to enable dvddbuck regulator: %d\n", ret);
++			return ret;
++		}
++		ret = regulator_enable(ctx->supplies[2].consumer);
++		if (ret < 0) {
++			regulator_disable(ctx->supplies[1].consumer);
++			dev_err(dev, "Failed to enable dvddldo regulator: %d\n", ret);
++			return ret;
++		}
++		ctx->dt2w_suspended = false;
++	} else {
++		ret = regulator_bulk_enable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
++		if (ret < 0) {
++			dev_err(dev, "Failed to enable regulators: %d\n", ret);
++			return ret;
++		}
+ 	}
+ 
+ 	msleep(120);
+@@ -414,9 +439,8 @@ static int nt36532_prepare(struct drm_panel *panel)
+ 		
+ 	ret = ctx->desc->init_sequence(ctx);
+ 	if (ret < 0) {
+-		regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
+ 		dev_err(panel->dev, "failed to initialize panel: %d\n", ret);
+-		return ret;
++		goto fail;
+ 	}
+ 
+ 	if (!ctx->display_maker) {
+@@ -428,13 +452,13 @@ static int nt36532_prepare(struct drm_panel *panel)
+ 	ret = mipi_dsi_picture_parameter_set(dsi, &pps);
+ 	if (ret < 0) {
+ 		dev_err(panel->dev, "failed to transmit PPS: %d\n", ret);
+-		return ret;
++		goto fail;
+ 	}
+ 
+ 	ret = mipi_dsi_compression_mode(dsi, true);
+ 	if (ret < 0) {
+ 		dev_err(dev, "failed to enable compression mode: %d\n", ret);
+-		return ret;
++		goto fail;
+ 	}
+ 
+ 
+@@ -499,7 +523,15 @@ static int nt36532_unprepare(struct drm_panel *panel)
+ 		ctx->dsi[1]->mode_flags &= ~MIPI_DSI_MODE_LPM;
+ 
+ 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
+-	regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
++
++	if (nvt_ts_dt2w_enabled()) {
++		regulator_disable(ctx->supplies[2].consumer);
++		regulator_disable(ctx->supplies[1].consumer);
++		ctx->dt2w_suspended = true;
++	} else {
++		regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
++		ctx->dt2w_suspended = false;
++	}
+ 
+ 	return 0;
+ }
+@@ -752,6 +784,11 @@ static void nt36532_remove(struct mipi_dsi_device *dsi)
+ 	struct nt36532 *ctx = mipi_dsi_get_drvdata(dsi);
+ 
+ 	drm_panel_remove(&ctx->panel);
++
++	if (ctx->dt2w_suspended) {
++		regulator_disable(ctx->supplies[0].consumer);
++		ctx->dt2w_suspended = false;
++	}
+ }
+ 
+ static const struct of_device_id nt36532_of_match[] = {
+diff --git a/drivers/input/touchscreen/nt36523/nt36xxx.c b/drivers/input/touchscreen/nt36523/nt36xxx.c
+index 3e5caeb..7f0c022 100644
+--- a/drivers/input/touchscreen/nt36523/nt36xxx.c
++++ b/drivers/input/touchscreen/nt36523/nt36xxx.c
+@@ -75,6 +75,15 @@ Description:
+ return:
+ 	n.a.
+ *******************************************************/
++bool nvt_ts_dt2w_enabled(void)
++{
++	struct nvt_ts_data *ts_data = READ_ONCE(ts);
++
++	return ts_data && READ_ONCE(ts_data->db_wakeup) &&
++	       !READ_ONCE(ts_data->shutting_down);
++}
++EXPORT_SYMBOL_GPL(nvt_ts_dt2w_enabled);
++
+ static void nvt_irq_enable(bool enable)
+ {
+ 	if (enable) {
+@@ -882,6 +891,46 @@ static uint8_t nvt_wdt_fw_recovery(uint8_t *point_data)
+ 
+ 
+ #define POINT_DATA_LEN 65
++#if WAKEUP_GESTURE
++static void nvt_ts_wakeup_gesture_report(uint8_t *point_data)
++{
++	uint8_t input_id;
++	uint8_t func_type;
++	uint8_t func_id;
++	uint8_t gesture_id;
++
++	input_id = (uint8_t)(point_data[1] >> 3);
++	func_type = (uint8_t)point_data[2];
++	func_id = (uint8_t)point_data[3];
++
++	/* support fw special data protocol */
++	if ((input_id == DATA_PROTOCOL) && (func_type == FUNCPAGE_GESTURE)) {
++		gesture_id = func_id;
++	} else if (input_id > DATA_PROTOCOL) {
++		NVT_ERR("gesture_id %d is invalid, func_type=%d, func_id=%d\n",
++			input_id, func_type, func_id);
++		return;
++	} else {
++		gesture_id = input_id;
++	}
++
++	NVT_LOG("gesture_id = %d\n", gesture_id);
++
++	switch (gesture_id) {
++	case GESTURE_DOUBLE_CLICK:
++		NVT_LOG("Gesture : Double Click.\n");
++		input_report_key(ts->input_dev, KEY_WAKEUP, 1);
++		input_sync(ts->input_dev);
++		input_report_key(ts->input_dev, KEY_WAKEUP, 0);
++		input_sync(ts->input_dev);
++		break;
++	default:
++		NVT_LOG("Unknown gesture_id=%d\n", gesture_id);
++		break;
++	}
++}
++#endif /* #if WAKEUP_GESTURE */
++
+ /*******************************************************
+ Description:
+ 	Novatek touchscreen work function.
+@@ -917,6 +966,12 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
+ 
+ 	mutex_lock(&ts->lock);
+ 
++	if (!bTouchIsAwake) {
++		if (!ts->db_wakeup)
++			goto XFER_ERROR;
++		pm_wakeup_event(&ts->client->dev, 5000);
++	}
++
+ 	if (ts->dev_pm_suspend) {
+ 		ret = wait_for_completion_timeout(&ts->dev_pm_suspend_completion, msecs_to_jiffies(500));
+ 		if (!ret) {
+@@ -937,11 +992,20 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
+ 	/* ESD protect by FW handshake */
+ 	if (nvt_fw_recovery(point_data)) {
+ #if NVT_TOUCH_ESD_PROTECT
+-		nvt_esd_check_enable(true);
++		if (bTouchIsAwake)
++			nvt_esd_check_enable(true);
+ #endif /* #if NVT_TOUCH_ESD_PROTECT */
+ 		goto XFER_ERROR;
+ 	}
+ 
++	if (!bTouchIsAwake) {
++#if WAKEUP_GESTURE
++		if (ts->db_wakeup)
++			nvt_ts_wakeup_gesture_report(point_data);
++#endif /* #if WAKEUP_GESTURE */
++		goto XFER_ERROR;
++	}
++
+ 	finger_cnt = 0;
+ 
+ 	for (i = 0; i < ts->max_touch_num; i++) {
+@@ -1195,6 +1259,54 @@ static void nvt_resume_work(struct work_struct *work)
+ 	nvt_ts_resume(&ts_core->client->dev);
+ }
+ 
++static ssize_t double_tap_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct nvt_ts_data *ts_data = dev_get_drvdata(dev);
++	int val;
++
++	if (!ts_data)
++		return -ENODEV;
++
++	mutex_lock(&ts_data->lock);
++	if (ts_data->gesture_command_delayed >= 0)
++		val = ts_data->gesture_command_delayed;
++	else
++		val = ts_data->db_wakeup;
++	mutex_unlock(&ts_data->lock);
++
++	return sysfs_emit(buf, "%d\n", !!val);
++}
++
++static ssize_t double_tap_store(struct device *dev,
++				struct device_attribute *attr,
++				const char *buf, size_t count)
++{
++	struct nvt_ts_data *ts_data = dev_get_drvdata(dev);
++	unsigned long val;
++	int ret;
++
++	if (!ts_data)
++		return -ENODEV;
++
++	ret = kstrtoul(buf, 0, &val);
++	if (ret)
++		return ret;
++
++	mutex_lock(&ts_data->lock);
++	if (!bTouchIsAwake) {
++		ts_data->gesture_command_delayed = !!val;
++	} else {
++		ts_data->db_wakeup = !!val;
++		ts_data->gesture_command_delayed = -1;
++	}
++	mutex_unlock(&ts_data->lock);
++
++	return count;
++}
++
++static DEVICE_ATTR_RW(double_tap);
++
+ /*******************************************************
+ Description:
+ 	Novatek touchscreen driver probe function.
+@@ -1279,6 +1391,7 @@ static int32_t nvt_ts_probe(struct spi_device *client)
+ 
+ 	mutex_init(&ts->lock);
+ 	mutex_init(&ts->xbuf_lock);
++	mutex_init(&ts->irq_wake_mutex);
+ 
+ 	/* If the device follows a DRM panel, configure panel follower */
+ 	if (drm_is_panel_follower(&client->dev)) {
+@@ -1346,8 +1459,9 @@ NVT_LOG("Hi2\n");
+ 	ts->input_dev->evbit[0] = BIT_MASK(EV_SYN) | BIT_MASK(EV_KEY) | BIT_MASK(EV_ABS);
+ 	ts->input_dev->keybit[BIT_WORD(BTN_TOUCH)] = BIT_MASK(BTN_TOUCH);
+ 	ts->input_dev->propbit[0] = BIT(INPUT_PROP_DIRECT);
++	input_set_capability(ts->input_dev, EV_KEY, KEY_WAKEUP);
+ 
+-	ts->db_wakeup = 0;
++	ts->db_wakeup = 1;
+ 	ts->fw_ver = 0;
+ 	ts->x_num = 32;
+ 	ts->y_num = 50;
+@@ -1397,6 +1511,9 @@ NVT_LOG("Hi2\n");
+ 		goto err_input_register_device_failed;
+ 	}
+ 
++	device_init_wakeup(&client->dev, true);
++	device_init_wakeup(&ts->input_dev->dev, true);
++
+ 	if (ts->pen_support) {
+ 		//---allocate pen input device---
+ 		ts->pen_input_dev = input_allocate_device();
+@@ -1516,6 +1633,12 @@ NVT_LOG("Hi2\n");
+ 	INIT_WORK(&ts->resume_work, nvt_resume_work);
+ 	INIT_WORK(&ts->suspend_work, nvt_suspend_work);
+ 
++	ret = device_create_file(&client->dev, &dev_attr_double_tap);
++	if (ret) {
++		NVT_ERR("create double_tap sysfs failed. ret=%d\n", ret);
++		goto err_create_sysfs_failed;
++	}
++
+ 	bTouchIsAwake = 1;
+ 	NVT_LOG("end\n");
+ 
+@@ -1523,6 +1646,13 @@ NVT_LOG("Hi2\n");
+ 
+ 	return 0;
+ 
++err_create_sysfs_failed:
++	if (ts->event_wq) {
++		cancel_work_sync(&ts->resume_work);
++		cancel_work_sync(&ts->suspend_work);
++		destroy_workqueue(ts->event_wq);
++		ts->event_wq = NULL;
++	}
+ err_alloc_work_thread_failed:
+ 
+ #if NVT_TOUCH_ESD_PROTECT
+@@ -1566,6 +1696,7 @@ err_input_register_device_failed:
+ err_input_dev_alloc_failed:
+ err_panelwait_failed:
+ err_chipvertrim_failed:
++	mutex_destroy(&ts->irq_wake_mutex);
+ 	mutex_destroy(&ts->xbuf_lock);
+ 	mutex_destroy(&ts->lock);
+ 	nvt_gpio_deconfig(ts);
+@@ -1619,8 +1750,21 @@ static void nvt_ts_remove(struct spi_device *client)
+ #endif
+ 
+ 	nvt_irq_enable(false);
++	mutex_lock(&ts->irq_wake_mutex);
++	if (ts->irq_wake_enabled) {
++		disable_irq_wake(client->irq);
++		ts->irq_wake_enabled = false;
++	}
++	if (ts->pm_irq_wake_enabled) {
++		disable_irq_wake(client->irq);
++		ts->pm_irq_wake_enabled = false;
++	}
++	mutex_unlock(&ts->irq_wake_mutex);
+ 	free_irq(client->irq, ts);
+ 
++	device_remove_file(&client->dev, &dev_attr_double_tap);
++
++	mutex_destroy(&ts->irq_wake_mutex);
+ 	mutex_destroy(&ts->xbuf_lock);
+ 	mutex_destroy(&ts->lock);
+ 
+@@ -1642,7 +1786,7 @@ static void nvt_ts_remove(struct spi_device *client)
+ 
+ 	if (ts) {
+ 		kfree(ts);
+-		ts = NULL;
++		WRITE_ONCE(ts, NULL);
+ 	}
+ }
+ 
+@@ -1656,6 +1800,16 @@ static void nvt_ts_shutdown(struct spi_device *client)
+ 	WRITE_ONCE(ts->shutting_down, true);
+ 
+ 	nvt_irq_enable(false);
++	mutex_lock(&ts->irq_wake_mutex);
++	if (ts->irq_wake_enabled) {
++		disable_irq_wake(client->irq);
++		ts->irq_wake_enabled = false;
++	}
++	if (ts->pm_irq_wake_enabled) {
++		disable_irq_wake(client->irq);
++		ts->pm_irq_wake_enabled = false;
++	}
++	mutex_unlock(&ts->irq_wake_mutex);
+ 
+ 	if (ts->event_wq) {
+ 		cancel_work_sync(&ts->resume_work);
+@@ -1730,17 +1884,22 @@ static int32_t nvt_ts_suspend(struct device *dev)
+ 
+ 	if (ts->db_wakeup) {
+ 		/*---write command to enter "wakeup gesture mode"---*/
+-		/*DoubleClick wakeup CMD was sent by display to meet timing*/
+-		/*
++		nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HOST_CMD);
+ 		buf[0] = EVENT_MAP_HOST_CMD;
+ 		buf[1] = 0x13;
+ 		CTP_SPI_WRITE(ts->client, buf, 2);
+-		*/
+-		enable_irq_wake(ts->client->irq);
++
++		mutex_lock(&ts->irq_wake_mutex);
++		if (device_may_wakeup(dev) && !ts->irq_wake_enabled) {
++			if (enable_irq_wake(ts->client->irq) == 0)
++				ts->irq_wake_enabled = true;
++		}
++		mutex_unlock(&ts->irq_wake_mutex);
+ 
+ 		NVT_LOG("Enabled touch wakeup gesture\n");
+ 	} else {
+ 		/*---write command to enter "deep sleep mode"---*/
++		nvt_set_page(ts->mmap->EVENT_BUF_ADDR | EVENT_MAP_HOST_CMD);
+ 		buf[0] = EVENT_MAP_HOST_CMD;
+ 		buf[1] = 0x11;
+ 		CTP_SPI_WRITE(ts->client, buf, 2);
+@@ -1809,9 +1968,15 @@ static int32_t nvt_ts_resume(struct device *dev)
+ 
+ 	nvt_check_fw_reset_state(RESET_STATE_REK);
+ 
+-	if (!ts->db_wakeup && !ts->irq_enabled) {
+-		nvt_irq_enable(true);
++	mutex_lock(&ts->irq_wake_mutex);
++	if (ts->irq_wake_enabled) {
++		disable_irq_wake(ts->client->irq);
++		ts->irq_wake_enabled = false;
+ 	}
++	mutex_unlock(&ts->irq_wake_mutex);
++
++	if (!ts->irq_enabled)
++		nvt_irq_enable(true);
+ 
+ #if NVT_TOUCH_ESD_PROTECT
+ 	nvt_esd_check_enable(false);
+@@ -1821,6 +1986,12 @@ static int32_t nvt_ts_resume(struct device *dev)
+ 
+ 	bTouchIsAwake = 1;
+ 
++	if (ts->gesture_command_delayed >= 0) {
++		ts->db_wakeup = ts->gesture_command_delayed;
++		ts->gesture_command_delayed = -1;
++		NVT_LOG("execute delayed command, set double click wakeup %d\n", ts->db_wakeup);
++	}
++
+ 	mutex_unlock(&ts->lock);
+ 
+ 	disable_pen_input_device(false);
+@@ -1830,11 +2001,6 @@ static int32_t nvt_ts_resume(struct device *dev)
+ 	} else {
+ 		NVT_ERR("IC state may error,caused by suspend/resume flow, please CHECK!!");
+ 	}
+-	if (ts->gesture_command_delayed >= 0){
+-		ts->db_wakeup = ts->gesture_command_delayed;
+-		ts->gesture_command_delayed = -1;
+-		NVT_LOG("execute delayed command, set double click wakeup %d\n", ts->db_wakeup);
+-	}
+ 
+ 	if (ts->dev_pm_suspend)
+ 		pm_relax(dev);
+@@ -1845,10 +2011,15 @@ static int32_t nvt_ts_resume(struct device *dev)
+ 
+ static int nvt_pm_suspend(struct device *dev)
+ {
+-	if (device_may_wakeup(dev) && ts->db_wakeup) {
++	mutex_lock(&ts->irq_wake_mutex);
++	if (device_may_wakeup(dev) && ts->db_wakeup &&
++	    !ts->irq_wake_enabled && !ts->pm_irq_wake_enabled) {
+ 		NVT_LOG("enable touch irq wake\n");
+-		enable_irq_wake(ts->client->irq);
++		if (enable_irq_wake(ts->client->irq) == 0)
++			ts->pm_irq_wake_enabled = true;
+ 	}
++	mutex_unlock(&ts->irq_wake_mutex);
++
+ 	ts->dev_pm_suspend = true;
+ 	reinit_completion(&ts->dev_pm_suspend_completion);
+ 
+@@ -1857,12 +2028,16 @@ static int nvt_pm_suspend(struct device *dev)
+ 
+ static int nvt_pm_resume(struct device *dev)
+ {
+-	if (device_may_wakeup(dev) && ts->db_wakeup) {
++	ts->dev_pm_suspend = false;
++	complete(&ts->dev_pm_suspend_completion);
++
++	mutex_lock(&ts->irq_wake_mutex);
++	if (ts->pm_irq_wake_enabled) {
+ 		NVT_LOG("disable touch irq wake\n");
+ 		disable_irq_wake(ts->client->irq);
++		ts->pm_irq_wake_enabled = false;
+ 	}
+-	ts->dev_pm_suspend = false;
+-	complete(&ts->dev_pm_suspend_completion);
++	mutex_unlock(&ts->irq_wake_mutex);
+ 
+ 	return 0;
+ }
+@@ -1907,6 +2082,20 @@ static int panel_prepared(struct drm_panel_follower *follower)
+ 	return 0;
+ }
+ 
++static int panel_disabling(struct drm_panel_follower *follower)
++{
++	struct nvt_ts_data *ts = container_of(follower, struct nvt_ts_data, panel_follower);
++
++	if (READ_ONCE(ts->shutting_down))
++		return 0;
++
++	NVT_LOG("panel disabling\n");
++
++	if (ts->event_wq)
++		flush_workqueue(ts->event_wq);
++	return nvt_ts_suspend(&ts->client->dev);
++}
++
+ static int panel_unpreparing(struct drm_panel_follower *follower)
+ {
+ 	struct nvt_ts_data *ts = container_of(follower, struct nvt_ts_data, panel_follower);
+@@ -1925,6 +2114,7 @@ static int panel_unpreparing(struct drm_panel_follower *follower)
+ 
+ static struct drm_panel_follower_funcs nt36xxx_panel_follower_funcs = {
+ 	.panel_prepared = panel_prepared,
++	.panel_disabling = panel_disabling,
+ 	.panel_unpreparing = panel_unpreparing,
+ };
+ 
+diff --git a/drivers/input/touchscreen/nt36523/nt36xxx.h b/drivers/input/touchscreen/nt36523/nt36xxx.h
+index fbb1cf6..0e8a3e2 100644
+--- a/drivers/input/touchscreen/nt36523/nt36xxx.h
++++ b/drivers/input/touchscreen/nt36523/nt36xxx.h
+@@ -39,6 +39,7 @@ struct nt36532 {
+ 	struct regulator_bulk_data supplies[3];
+ 	struct gpio_desc *reset_gpio;
+ 	u8 display_maker;
++	bool dt2w_suspended;
+ };
+ 
+ #include "nt36xxx_mem_map.h"
+@@ -99,6 +100,10 @@ extern const uint16_t touch_key_array[TOUCH_KEY_NUM];
+ #define FUNCPAGE_PALM 4
+ #define PACKET_PALM_ON 3
+ #define PACKET_PALM_OFF 4
++#define WAKEUP_GESTURE 1
++#define FUNCPAGE_GESTURE 1
++#define DATA_PROTOCOL 30
++#define GESTURE_DOUBLE_CLICK 15
+ 
+ #define BOOT_UPDATE_FIRMWARE 1
+ #define DEFAULT_BOOT_UPDATE_FIRMWARE_NAME "novatek/nt36523.bin"
+@@ -175,7 +180,10 @@ struct nvt_ts_data {
+ 	uint8_t *rbuf;
+ 	uint8_t *xbuf;
+ 	struct mutex xbuf_lock;
++	struct mutex irq_wake_mutex;
+ 	bool irq_enabled;
++	bool irq_wake_enabled;
++	bool pm_irq_wake_enabled;
+ 	uint8_t cascade;
+ 	bool pen_support;
+ 	bool wgp_stylus;
+@@ -260,6 +268,7 @@ bool nvt_get_dbgfw_status(void);
+ int32_t nvt_set_pocket_palm_switch(uint8_t pocket_palm_switch);
+ int32_t nvt_wait_auto_copy(void);
+ int32_t disable_pen_input_device(bool disable);
++bool nvt_ts_dt2w_enabled(void);
+ #if NVT_TOUCH_ESD_PROTECT
+ extern void nvt_esd_check_enable(uint8_t enable);
+ #endif /* #if NVT_TOUCH_ESD_PROTECT */
