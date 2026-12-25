@@ -13,9 +13,11 @@ case "$1" in
       --property=Type=oneshot \
       /bin/sh -c '
         sleep 1
+        /usr/bin/systemctl stop iio-sensor-proxy.service || true
         /usr/bin/systemctl restart hexagonrpcd-sdsp.service || true
-        sleep 1
-        /usr/bin/systemctl restart iio-sensor-proxy.service || true
+        sleep 2
+        /usr/bin/systemctl start iio-sensor-proxy.service || true
+        /usr/bin/systemctl start --no-block pipa-sensor-sync.service || true
       '
   ;;
 esac
