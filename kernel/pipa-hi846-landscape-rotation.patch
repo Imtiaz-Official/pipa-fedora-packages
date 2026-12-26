@@ -7,7 +7,7 @@ index c01c2c3..75ac785 100644
  
  		orientation = <0>;
 -		rotation = <270>;
-+		rotation = <0>;
++		rotation = <180>;
  
  		port {
  			camera_hi846_ep: endpoint {

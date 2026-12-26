@@ -2,18 +2,16 @@ From: Xiaomi Pad 6 Linux Port <pipa@localhost>
 Subject: [PATCH] ipa: simple: Add OV13B10 and Hi846 tuning files
 
 Add baseline SimpleIPA tuning files for the Xiaomi Pad 6 (pipa)
-rear (ov13b10) and front (hi846) sensors matching uncalibrated.yaml
-so IPAProxy resolves per-sensor configs without falling back to
-uncalibrated.yaml.
-
-BlackLevel auto-detection and Awb/Adjust/Agc remain enabled; Ccm stays
-commented out until on-device ColorChecker DNG calibration is performed.
+rear (ov13b10) and front (hi846) sensors with calibrated 16-bit
+blackLevel (4096 = 64 DN at 10-bit) so BlackLevel stays locked from
+frame 0 instead of dropping downward on dark launch shadows and
+distorting AWB gains.
 
 ---
- src/ipa/simple/data/hi846.yaml   | 19 +++++++++++++++++++
+ src/ipa/simple/data/hi846.yaml   | 20 ++++++++++++++++++++
  src/ipa/simple/data/meson.build  |  2 ++
- src/ipa/simple/data/ov13b10.yaml | 19 +++++++++++++++++++
- 3 files changed, 40 insertions(+)
+ src/ipa/simple/data/ov13b10.yaml | 20 ++++++++++++++++++++
+ 3 files changed, 42 insertions(+)
  create mode 100644 src/ipa/simple/data/hi846.yaml
  create mode 100644 src/ipa/simple/data/ov13b10.yaml
 
@@ -22,13 +20,14 @@ new file mode 100644
 index 00000000..c5d1b260
 --- /dev/null
 +++ b/src/ipa/simple/data/hi846.yaml
-@@ -0,0 +1,19 @@
+@@ -0,0 +1,20 @@
 +# SPDX-License-Identifier: CC0-1.0
 +%YAML 1.1
 +---
 +version: 1
 +algorithms:
 +  - BlackLevel:
++      blackLevel: 4096
 +  - Awb:
 +  # Color correction matrices can be defined here. The CCM algorithm
 +  # has a significant performance impact, and should only be enabled
@@ -60,13 +59,14 @@ new file mode 100644
 index 00000000..c5d1b260
 --- /dev/null
 +++ b/src/ipa/simple/data/ov13b10.yaml
-@@ -0,0 +1,19 @@
+@@ -0,0 +1,20 @@
 +# SPDX-License-Identifier: CC0-1.0
 +%YAML 1.1
 +---
 +version: 1
 +algorithms:
 +  - BlackLevel:
++      blackLevel: 4096
 +  - Awb:
 +  # Color correction matrices can be defined here. The CCM algorithm
 +  # has a significant performance impact, and should only be enabled

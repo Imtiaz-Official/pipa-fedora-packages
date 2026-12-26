@@ -3,7 +3,7 @@
 Name: kernel-pipa
 ExclusiveArch: aarch64
 Version: 7.1.7
-Release: 14.pipa%{?dist}
+Release: 15.pipa%{?dist}
 Summary: AIO package for linux kernel, modules and headers for Xiaomi Pad 6 (pipa).
 URL: https://github.com/rr1111/linux-pipa
 Source1: %{url}/archive/%{_commit}/linux-pipa-%{_commit}.tar.gz
@@ -28,6 +28,7 @@ Patch16: pipa-nt36532-double-tap-wake.patch
 Patch17: nu1665-silence-pen-soc-log-spam.patch
 Patch18: aw88261-cancel-start-work-and-quiet-pll-poll.patch
 Patch19: nt36523-fix-probe-and-resume-wakelock-leak.patch
+Patch20: hi846-add-hflip-vflip-controls.patch
 License: GPL-2.0-only
 
 BuildRequires: kmod, bash, coreutils, tar, git-core, which
@@ -79,6 +80,7 @@ cd linux-pipa-%{_commit}
 %patch -P 17 -p1
 %patch -P 18 -p1
 %patch -P 19 -p1
+%patch -P 20 -p1
 cp %{SOURCE2} .config
 
 %build
