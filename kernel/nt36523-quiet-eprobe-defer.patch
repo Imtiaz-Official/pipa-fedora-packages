@@ -1,0 +1,35 @@
+From: Pipa Fedora Packaging <pipa@local>
+Subject: [PATCH] input: touchscreen: nt36523: quiet expected -EPROBE_DEFER panel wait logs
+
+Because CONFIG_TOUCHSCREEN_NT36523_SPI is built-in while panel-novatek-nt36532
+loads as a module from initramfs, nvt_ts_probe() legitimately defers several
+times before panel_prepared() sets ts->panel_on. With NVT_DEBUG=1 (where
+NVT_LOG expands to pr_err), each probe attempt logs six "panel is off" errors
+and a "panel wait failed, ret=-517" error at KERN_ERR.
+
+Demote the per-retry wait log to dev_dbg() and use dev_err_probe() for the
+-EPROBE_DEFER return so deferred probes stay silent at KERN_ERR while still
+populating devices_deferred.
+---
+ drivers/input/touchscreen/nt36523/nt36xxx.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/input/touchscreen/nt36523/nt36xxx.c b/drivers/input/touchscreen/nt36523/nt36xxx.c
+index 72eff98..1a2b3c4 100644
+--- a/drivers/input/touchscreen/nt36523/nt36xxx.c
++++ b/drivers/input/touchscreen/nt36523/nt36xxx.c
+@@ -1508,11 +1508,11 @@ NVT_LOG("Hi2\n");
+ 
+ 	while (!ts->panel_on) {
+ 		if(retry_count > 5) {
+-			ret = -EPROBE_DEFER;
+-			NVT_ERR("panel wait failed, ret=%d\n", ret);
++			ret = dev_err_probe(&client->dev, -EPROBE_DEFER,
++					    "panel wait failed\n");
+ 			goto err_panelwait_failed;
+ 		}
+-		NVT_LOG("panel is off, retry=%d\n", retry_count);
++		dev_dbg(&client->dev, "panel is off, retry=%d\n", retry_count);
+ 		retry_count++;
+ 		msleep(200);
+ 	}
