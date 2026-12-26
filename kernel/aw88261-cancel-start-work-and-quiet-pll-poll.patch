@@ -1,0 +1,282 @@
+From: Pipa Fedora Packaging <pipa@local>
+Subject: [PATCH] ASoC: aw88261: cancel async startup on stream stop and quiet PLL poll logs
+
+When userspace (e.g. WirePlumber/PipeWire probing during boot) prepares and
+immediately closes the TDM playback PCM, q6afe_port_stop() cuts the TDM clock
+before or during aw88261's queued start_work. Because SND_SOC_DAPM_POST_PMD
+neither cancelled nor aborted start_work, the worker spun through all 5
+retries (~2 seconds per amp) polling a dead bus, blocking POST_PMD on
+aw88261->lock and flooding dmesg -l err with hundreds of PLL/IIS check errors.
+
+Track active playback state via stream_active, abort start_work immediately
+and cancel it in POST_PMD/remove, ensure AMPPD is re-enabled on PLL failure,
+and demote per-poll IIS/PLL check logs to dev_dbg while keeping dev_err when
+an active stream genuinely fails to stabilize the PLL.
+---
+diff --git a/sound/soc/codecs/aw88261.c b/sound/soc/codecs/aw88261.c
+index dc619be..28544b4 100644
+--- a/sound/soc/codecs/aw88261.c
++++ b/sound/soc/codecs/aw88261.c
+@@ -172,7 +172,7 @@ static int aw88261_dev_get_iis_status(struct aw_device *aw_dev)
+ 		if (pll_lock && clks_available)
+ 			return 0;
+ 
+-		dev_err(aw_dev->dev,
++		dev_dbg(aw_dev->dev,
+ 			"IIS signal is not OK, pll_lock:%d, clks_available:%d, reg_val:0x%04x",
+ 			pll_lock, clks_available, reg_val);
+ 		return -EINVAL;
+@@ -186,14 +186,18 @@ static int aw88261_dev_get_iis_status(struct aw_device *aw_dev)
+ 	return ret;
+ }
+ 
+-static int aw88261_dev_check_mode1_pll(struct aw_device *aw_dev)
++static int aw88261_dev_check_mode1_pll(struct aw88261 *aw88261)
+ {
++	struct aw_device *aw_dev = aw88261->aw_pa;
+ 	int ret, i;
+ 
+ 	for (i = 0; i < AW88261_DEV_SYSST_CHECK_MAX; i++) {
++		if (!atomic_read(&aw88261->stream_active))
++			return -ECANCELED;
++
+ 		ret = aw88261_dev_get_iis_status(aw_dev);
+ 		if (ret) {
+-			dev_err(aw_dev->dev, "mode1 iis signal check error");
++			dev_dbg(aw_dev->dev, "mode1 iis signal check error");
+ 			usleep_range(AW88261_2000_US, AW88261_2000_US + 10);
+ 		} else {
+ 			return ret;
+@@ -203,8 +207,9 @@ static int aw88261_dev_check_mode1_pll(struct aw_device *aw_dev)
+ 	return -EPERM;
+ }
+ 
+-static int aw88261_dev_check_mode2_pll(struct aw_device *aw_dev)
++static int aw88261_dev_check_mode2_pll(struct aw88261 *aw88261)
+ {
++	struct aw_device *aw_dev = aw88261->aw_pa;
+ 	unsigned int reg_val;
+ 	int ret, i;
+ 
+@@ -240,8 +245,10 @@ static int aw88261_dev_check_mode2_pll(struct aw_device *aw_dev)
+ 	if (ret == 0) {
+ 		usleep_range(AW88261_2000_US, AW88261_2000_US + 10);
+ 		for (i = 0; i < AW88261_DEV_SYSST_CHECK_MAX; i++) {
+-			ret = aw88261_dev_check_mode1_pll(aw_dev);
+-			if (ret) {
++			ret = aw88261_dev_check_mode1_pll(aw88261);
++			if (ret == -ECANCELED) {
++				break;
++			} else if (ret) {
+ 				dev_err(aw_dev->dev, "mode2 switch to mode1, iis signal check error");
+ 				usleep_range(AW88261_2000_US, AW88261_2000_US + 10);
+ 			} else {
+@@ -253,8 +260,9 @@ static int aw88261_dev_check_mode2_pll(struct aw_device *aw_dev)
+ 	return ret;
+ }
+ 
+-static int aw88261_dev_check_syspll(struct aw_device *aw_dev)
++static int aw88261_dev_check_syspll(struct aw88261 *aw88261)
+ {
++	struct aw_device *aw_dev = aw88261->aw_pa;
+ 	int ret;
+ 
+ 	if (aw88261_is_pipa()) {
+@@ -262,27 +270,28 @@ static int aw88261_dev_check_syspll(struct aw_device *aw_dev)
+ 		const int max_retries = 20;
+ 
+ 		while (retry_count < max_retries) {
+-			ret = aw88261_dev_check_mode1_pll(aw_dev);
+-			if (!ret)
+-				break;
+-			retry_count++;
+-		}
++			if (!atomic_read(&aw88261->stream_active))
++				return -ECANCELED;
+ 
+-		if (retry_count == max_retries) {
+-			dev_err(aw_dev->dev,
+-				"Failed to stabilize PLL after %d attempts",
+-				max_retries);
+-			return -ETIMEDOUT;
++			ret = aw88261_dev_check_mode1_pll(aw88261);
++			if (!ret || ret == -ECANCELED)
++				return ret;
++			retry_count++;
+ 		}
+ 
+-		return ret;
++		dev_err(aw_dev->dev,
++			"Failed to stabilize PLL after %d attempts",
++			max_retries);
++		return -ETIMEDOUT;
+ 	}
+ 
+-	ret = aw88261_dev_check_mode1_pll(aw_dev);
+-	if (ret) {
++	ret = aw88261_dev_check_mode1_pll(aw88261);
++	if (ret == -ECANCELED) {
++		return ret;
++	} else if (ret) {
+ 		dev_dbg(aw_dev->dev, "mode1 check iis failed try switch to mode2 check");
+-		ret = aw88261_dev_check_mode2_pll(aw_dev);
+-		if (ret) {
++		ret = aw88261_dev_check_mode2_pll(aw88261);
++		if (ret && ret != -ECANCELED) {
+ 			dev_err(aw_dev->dev, "mode2 check iis failed");
+ 			return ret;
+ 		}
+@@ -291,13 +300,17 @@ static int aw88261_dev_check_syspll(struct aw_device *aw_dev)
+ 	return ret;
+ }
+ 
+-static int aw88261_dev_check_sysst(struct aw_device *aw_dev)
++static int aw88261_dev_check_sysst(struct aw88261 *aw88261)
+ {
++	struct aw_device *aw_dev = aw88261->aw_pa;
+ 	unsigned int check_val;
+ 	unsigned int reg_val;
+ 	int ret, i;
+ 
+ 	for (i = 0; i < AW88261_DEV_SYSST_CHECK_MAX; i++) {
++		if (!atomic_read(&aw88261->stream_active))
++			return -ECANCELED;
++
+ 		ret = regmap_read(aw_dev->regmap, AW88261_SYSST_REG, &reg_val);
+ 		if (ret)
+ 			return ret;
+@@ -653,9 +666,10 @@ static int aw88261_dev_start(struct aw88261 *aw88261)
+ 	aw88261_dev_pwd(aw_dev, false);
+ 	usleep_range(AW88261_2000_US, AW88261_2000_US + 10);
+ 
+-	ret = aw88261_dev_check_syspll(aw_dev);
++	ret = aw88261_dev_check_syspll(aw88261);
+ 	if (ret) {
+-		dev_err(aw_dev->dev, "pll check failed cannot start");
++		if (ret != -ECANCELED)
++			dev_err(aw_dev->dev, "pll check failed cannot start");
+ 		goto pll_check_fail;
+ 	}
+ 
+@@ -664,9 +678,10 @@ static int aw88261_dev_start(struct aw88261 *aw88261)
+ 	usleep_range(AW88261_1000_US, AW88261_1000_US + 50);
+ 
+ 	/* check i2s status */
+-	ret = aw88261_dev_check_sysst(aw_dev);
++	ret = aw88261_dev_check_sysst(aw88261);
+ 	if (ret) {
+-		dev_err(aw_dev->dev, "sysst check failed");
++		if (ret != -ECANCELED)
++			dev_err(aw_dev->dev, "sysst check failed");
+ 		goto sysst_check_fail;
+ 	}
+ 
+@@ -697,6 +712,7 @@ sysst_check_fail:
+ 	aw88261_dev_clear_int_status(aw_dev);
+ 	aw88261_dev_amppd(aw_dev, true);
+ pll_check_fail:
++	aw88261_dev_amppd(aw_dev, true);
+ 	aw88261_dev_pwd(aw_dev, true);
+ 	aw_dev->status = AW88261_DEV_PW_OFF;
+ 
+@@ -766,13 +782,18 @@ static void aw88261_start_pa(struct aw88261 *aw88261)
+ 	int ret, i;
+ 
+ 	for (i = 0; i < AW88261_START_RETRIES; i++) {
++		if (!atomic_read(&aw88261->stream_active))
++			break;
++
+ 		ret = aw88261_reg_update(aw88261, aw88261->phase_sync);
+ 		if (ret) {
+ 			dev_err(aw88261->aw_pa->dev, "fw update failed, cnt:%d\n", i);
+ 			continue;
+ 		}
+ 		ret = aw88261_dev_start(aw88261);
+-		if (ret) {
++		if (ret == -ECANCELED) {
++			break;
++		} else if (ret) {
+ 			dev_err(aw88261->aw_pa->dev, "aw88261 device start failed. retry = %d", i);
+ 			continue;
+ 		} else {
+@@ -788,7 +809,8 @@ static void aw88261_startup_work(struct work_struct *work)
+ 		container_of(work, struct aw88261, start_work.work);
+ 
+ 	mutex_lock(&aw88261->lock);
+-	aw88261_start_pa(aw88261);
++	if (atomic_read(&aw88261->stream_active))
++		aw88261_start_pa(aw88261);
+ 	mutex_unlock(&aw88261->lock);
+ }
+ 
+@@ -997,6 +1019,7 @@ static int aw88261_profile_set(struct snd_kcontrol *kcontrol,
+ 
+ 	if (aw88261->aw_pa->status) {
+ 		aw88261_dev_stop(aw88261->aw_pa);
++		atomic_set(&aw88261->stream_active, 1);
+ 		aw88261_start(aw88261, AW88261_SYNC_START);
+ 	}
+ 
+@@ -1094,18 +1117,23 @@ static int aw88261_playback_event(struct snd_soc_dapm_widget *w,
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+ 	struct aw88261 *aw88261 = snd_soc_component_get_drvdata(component);
+ 
+-	mutex_lock(&aw88261->lock);
+ 	switch (event) {
+ 	case SND_SOC_DAPM_PRE_PMU:
++		mutex_lock(&aw88261->lock);
++		atomic_set(&aw88261->stream_active, 1);
+ 		aw88261_start(aw88261, AW88261_ASYNC_START);
++		mutex_unlock(&aw88261->lock);
+ 		break;
+ 	case SND_SOC_DAPM_POST_PMD:
++		atomic_set(&aw88261->stream_active, 0);
++		cancel_delayed_work_sync(&aw88261->start_work);
++		mutex_lock(&aw88261->lock);
+ 		aw88261_dev_stop(aw88261->aw_pa);
++		mutex_unlock(&aw88261->lock);
+ 		break;
+ 	default:
+ 		break;
+ 	}
+-	mutex_unlock(&aw88261->lock);
+ 
+ 	return 0;
+ }
+@@ -1320,6 +1348,7 @@ static void aw88261_codec_remove(struct snd_soc_component *aw_codec)
+ {
+ 	struct aw88261 *aw88261 = snd_soc_component_get_drvdata(aw_codec);
+ 
++	atomic_set(&aw88261->stream_active, 0);
+ 	cancel_delayed_work_sync(&aw88261->start_work);
+ }
+ 
+@@ -1420,6 +1449,7 @@ static int aw88261_i2c_probe(struct i2c_client *i2c)
+ 		return -ENOMEM;
+ 
+ 	mutex_init(&aw88261->lock);
++	atomic_set(&aw88261->stream_active, 0);
+ 
+ 	i2c_set_clientdata(i2c, aw88261);
+ 
+diff --git a/sound/soc/codecs/aw88261.h b/sound/soc/codecs/aw88261.h
+index 23ab8d2..047e372 100644
+--- a/sound/soc/codecs/aw88261.h
++++ b/sound/soc/codecs/aw88261.h
+@@ -11,6 +11,8 @@
+ #ifndef __AW88261_H__
+ #define __AW88261_H__
+ 
++#include <linux/atomic.h>
++
+ #define AW88261_ID_REG			(0x00)
+ #define AW88261_SYSST_REG		(0x01)
+ #define AW88261_SYSINT_REG		(0x02)
+@@ -454,6 +456,7 @@ struct aw88261 {
+ 	unsigned int sysclk;
+ 
+ 	bool phase_sync;
++	atomic_t stream_active;
+ };
+ 
+ #endif

@@ -1,0 +1,51 @@
+diff --git a/drivers/input/touchscreen/nt36523/nt36xxx.c b/drivers/input/touchscreen/nt36523/nt36xxx.c
+index 82441de..72eff98 100644
+--- a/drivers/input/touchscreen/nt36523/nt36xxx.c
++++ b/drivers/input/touchscreen/nt36523/nt36xxx.c
+@@ -1678,7 +1678,8 @@ NVT_LOG("Hi2\n");
+ 	ts->pen_is_charge = false;
+ 
+ 	ts->lkdown_readed =false;
+-	pm_stay_awake(&client->dev);
++	/* Use bounded wakeup grace for async boot FW update without leaking a permanent wakelock */
++	pm_wakeup_event(&client->dev, 5000);
+ 
+ 	ts->ic_state = NVT_IC_INIT;
+ 	ts->dev_pm_suspend = false;
+@@ -2069,13 +2070,17 @@ return:
+ static int32_t nvt_ts_resume(struct device *dev)
+ {
+ 	int ret = 0;
++	bool stayed_awake = false;
++
+ 	if (bTouchIsAwake) {
+ 		NVT_LOG("Touch is already resume\n");
+ 		return 0;
+ 	}
+ 
+-	if (ts->dev_pm_suspend)
++	if (READ_ONCE(ts->dev_pm_suspend)) {
+ 		pm_stay_awake(dev);
++		stayed_awake = true;
++	}
+ 
+ 	/* Keep touch IRQ disabled until firmware download completes */
+ 	nvt_irq_enable(false);
+@@ -2115,7 +2120,7 @@ static int32_t nvt_ts_resume(struct device *dev)
+ 					   msecs_to_jiffies(200));
+ 		}
+ 
+-		if (ts->dev_pm_suspend)
++		if (stayed_awake)
+ 			pm_relax(dev);
+ 		return ret;
+ 	}
+@@ -2151,7 +2156,7 @@ static int32_t nvt_ts_resume(struct device *dev)
+ 		NVT_ERR("IC state may error,caused by suspend/resume flow, please CHECK!!");
+ 	}
+ 
+-	if (ts->dev_pm_suspend)
++	if (stayed_awake)
+ 		pm_relax(dev);
+ 	NVT_LOG("end\n");
+ 

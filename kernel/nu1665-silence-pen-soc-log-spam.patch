@@ -1,0 +1,31 @@
+From: Pipa Fedora Packaging <pipa@local>
+Subject: [PATCH] power: supply: nu1665: silence pen SOC log spam when no pen is attached
+
+last_valid_pen_soc defaults to -1, which evaluates true in `if (val->intval)`
+whenever userspace (e.g. UPower) polls the fuda power_supply capacity
+property without a stylus attached, spamming dmesg at KERN_ERR.
+
+Demote both capacity-fallback trace prints to dev_dbg and only log the
+non-charging fallback when a valid (>= 0) SOC has been recorded.
+---
+diff --git a/drivers/power/supply/nu1665.c b/drivers/power/supply/nu1665.c
+index f11b924..bc110cb 100644
+--- a/drivers/power/supply/nu1665.c
++++ b/drivers/power/supply/nu1665.c
+@@ -2302,13 +2302,13 @@ static int nu1665_get_prop(struct power_supply *psy,
+ 				val->intval = chip->reverse_pen_soc;
+ 			} else {
+ 				val->intval = last_valid_pen_soc;
+-				dev_err(chip->dev, "print last valid pen soc: %d\n",
++				dev_dbg(chip->dev, "print last valid pen soc: %d\n",
+ 					    val->intval);
+ 			}
+ 		} else {
+ 			val->intval = last_valid_pen_soc;
+-			if (val->intval)
+-				dev_err(chip->dev, "report last valid pen soc: %d\n",
++			if (val->intval >= 0)
++				dev_dbg(chip->dev, "report last valid pen soc: %d\n",
+ 					    val->intval);
+ 		}
+ 		break;

@@ -3,7 +3,7 @@
 Name: kernel-pipa
 ExclusiveArch: aarch64
 Version: 7.1.7
-Release: 13.pipa%{?dist}
+Release: 14.pipa%{?dist}
 Summary: AIO package for linux kernel, modules and headers for Xiaomi Pad 6 (pipa).
 URL: https://github.com/rr1111/linux-pipa
 Source1: %{url}/archive/%{_commit}/linux-pipa-%{_commit}.tar.gz
@@ -25,6 +25,9 @@ Patch13: 0222-soc-qcom-smp2p-reset-inbound-state-only-on-restart.patch
 Patch14: nanosic-803-async-resume.patch
 Patch15: pipa-hi846-landscape-rotation.patch
 Patch16: pipa-nt36532-double-tap-wake.patch
+Patch17: nu1665-silence-pen-soc-log-spam.patch
+Patch18: aw88261-cancel-start-work-and-quiet-pll-poll.patch
+Patch19: nt36523-fix-probe-and-resume-wakelock-leak.patch
 License: GPL-2.0-only
 
 BuildRequires: kmod, bash, coreutils, tar, git-core, which
@@ -73,6 +76,9 @@ cd linux-pipa-%{_commit}
 %patch -P 14 -p1
 %patch -P 15 -p1
 %patch -P 16 -p1
+%patch -P 17 -p1
+%patch -P 18 -p1
+%patch -P 19 -p1
 cp %{SOURCE2} .config
 
 %build
